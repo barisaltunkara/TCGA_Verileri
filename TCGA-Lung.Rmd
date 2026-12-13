@@ -1,0 +1,185 @@
+---
+title: "TCGA-Lung"
+author: "BarisAltunkara"
+date: "2026-12-09"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(TCGAbiolinks)
+library(SummarizedExperiment)
+library(dplyr)
+```
+
+1. TCGA-LUAD ve TCGA-LUSC için Primary Tumor Sorguları
+```{r}
+query_luad <- GDCquery(
+  project = "TCGA-LUAD",
+  data.category = "Transcriptome Profiling",
+  data.type = "Gene Expression Quantification",
+  workflow.type = "STAR - Counts",
+  sample.type = "Primary Tumor"
+)
+```
+
+```{r}
+query_lusc <- GDCquery(
+  project = "TCGA-LUSC",
+  data.category = "Transcriptome Profiling",
+  data.type = "Gene Expression Quantification",
+  workflow.type = "STAR - Counts",
+  sample.type = "Primary Tumor"
+)
+```
+
+```{r}
+df_luad <- getResults(query_luad) %>%
+  mutate(source_project = "TCGA-LUAD")
+
+df_lusc <- getResults(query_lusc) %>%
+  mutate(source_project = "TCGA-LUSC")
+
+df_all <- bind_rows(df_luad, df_lusc)
+```
+
+Eğer yeterli gelmezse CPTAC-3 örneklerini elde etmek için burayı kullan. Yalnız CPTAC-3 örnekleri içinde sadece akciğer örnekleri yok. Dolayısıyla seçerken bir filtreleme yapılmalı.
+```{r}
+q_cptac_lung <- GDCquery(
+  project = "CPTAC-3",
+  data.category = "Transcriptome Profiling",
+  data.type = "Gene Expression Quantification",
+  workflow.type = "STAR - Counts",
+  sample.type = "Primary Tumor"
+)
+
+res_cptac_lung <- getResults(q_cptac_lung)
+
+# Bronchus and lung birincil bölge vakalarını filtreleme
+if ("cases.primary_site" %in% colnames(res_cptac_lung)) {
+  res_cptac_lung <- res_cptac_lung %>%
+    filter(grepl("Bronchus and lung", `cases.primary_site`, ignore.case = TRUE))
+}
+
+cat("CPTAC-3 Akciğer (Primary Tumor) aday dosya sayısı:", nrow(res_cptac_lung), "\n")
+```
+
+
+```{r}
+cat("Toplam Primary Tumor (LUAD + LUSC):", nrow(df_all), "\n")
+```
+
+2. Tam 1000 örnek seçimi (1000'den azsa CPTAC-3 akciğer ile tamamla)
+```{r}
+set.seed(34)
+target_n <- 1000
+
+if (nrow(df_all) >= target_n) {
+  selected_df <- df_all %>% slice_sample(n = target_n)
+} else {
+  selected_df <- df_all
+}
+```
+
+Seçilen barkodları proje bazında ayır
+```{r}
+luad_barcodes <- selected_df %>% filter(source_project == "TCGA-LUAD") %>% pull(cases)
+lusc_barcodes <- selected_df %>% filter(source_project == "TCGA-LUSC") %>% pull(cases)
+```
+
+3. İndirme ve hazırlama
+```{r}
+se_list <- list()
+
+if (length(luad_barcodes) > 0) {
+  q_luad_sub <- GDCquery(
+    project = "TCGA-LUAD",
+    data.category = "Transcriptome Profiling",
+    data.type = "Gene Expression Quantification",
+    workflow.type = "STAR - Counts",
+    sample.type = "Primary Tumor",
+    barcode = luad_barcodes
+  )
+  GDCdownload(q_luad_sub, method = "api", files.per.chunk = 50)
+  se_list[["LUAD"]] <- GDCprepare(q_luad_sub)
+}
+```
+
+```{r}
+if (length(lusc_barcodes) > 0) {
+  q_lusc_sub <- GDCquery(
+    project = "TCGA-LUSC",
+    data.category = "Transcriptome Profiling",
+    data.type = "Gene Expression Quantification",
+    workflow.type = "STAR - Counts",
+    sample.type = "Primary Tumor",
+    barcode = lusc_barcodes
+  )
+  GDCdownload(q_lusc_sub, method = "api", files.per.chunk = 50)
+  se_list[["LUSC"]] <- GDCprepare(q_lusc_sub)
+}
+```
+
+4. Matris ve metadata birleştirme
+```{r}
+extract_counts_and_meta <- function(se_obj, proj_label){
+  cnt <- as.data.frame(assay(se_obj, "unstranded"))
+  meta <- as.data.frame(colData(se_obj))
+  meta$project_id <- proj_label
+  list(counts = cnt, meta = meta, genes = as.data.frame(rowData(se_obj)))
+}
+```
+
+```{r}
+res_list <- mapply(extract_counts_and_meta, se_list, names(se_list), SIMPLIFY = FALSE)
+```
+
+```{r}
+gene_annot <- res_list[[1]]$genes[, c("gene_id", "gene_name", "gene_type")]
+combined_counts <- cbind(gene_annot, do.call(cbind, lapply(res_list, function(x) x$counts)))
+```
+
+```{r}
+meta_cols <- c("barcode", "patient", "project_id", "sample_type", "gender", "race", "ethnicity", "age_at_index", "ajcc_pathologic_stage", "primary_diagnosis")
+
+combined_meta <- bind_rows(lapply(res_list, function(x){
+  avail <- intersect(meta_cols, colnames(x$meta))
+  df_m <- x$meta[, avail, drop=FALSE]
+  # Eksik sütun NA ile eklenir
+  for (col in setdiff(meta_cols, avail)) df_m[[col]] <- NA
+  df_m[, meta_cols]
+}))
+```
+
+5. Etnik ve ırk dağılımını kontrol et
+```{r}
+cat("\n--- Irk (Race) Dağılımı ---\n")
+print(table(combined_meta$race, useNA="ifany"))
+
+cat("\n--- Etnik Köken (Ethnicity) Dağılımı ---\n")
+print(table(combined_meta$ethnicity, useNA="ifany"))
+```
+
+6. Kayıt
+```{r}
+out_dir <- "TCGA_Verileri/2_Lung_LUAD_LUSC"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+write.table(combined_counts, file.path(out_dir, "Lung_PrimaryTumor_counts_1000.tsv"), sep = "\t", row.names = FALSE, quote = FALSE)
+write.csv(combined_meta, file.path(out_dir, "Lung_PrimaryTumor_metadata_1000.csv"), row.names = FALSE)
+saveRDS(se_list, file.path(out_dir, "Lung_PrimaryTumor_se_1000.rds"))
+```
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,117 @@
+---
+title: "TCGA-Breast"
+author: "BarisAltunkara"
+date: "2026-12-06"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+#if (!requireNamespace("BiocManager", quietly = TRUE)) #install.packages("BiocManager")
+#BiocManager::install(c("TCGAbiolinks", "SummarizedExperiment"))
+
+library(TCGAbiolinks)
+library(SummarizedExperiment)
+library(dplyr)
+```
+
+1. Sorgu Oluşturma (TCGA-BRCA - STAR Ham Sayımlar)
+```{r}
+query_brca <- GDCquery(
+  project = "TCGA-BRCA",
+  data.category = "Transcriptome Profiling",
+  data.type = "Gene Expression Quantification",
+  workflow.type = "STAR - Counts"
+)
+```
+
+Sorgu sonuçlarını incele ve istediğin örnekleri seç.
+```{r}
+results_df <- getResults(query_brca)
+```
+
+Sadece Primary Tumor örneklerini almak istersek
+```{r}
+results_df_PrimaryT <- results_df %>% 
+  filter(sample_type == "Primary Tumor")
+```
+
+Tekrarlanabilir rastgele seçim için
+```{r}
+set.seed(34)
+selected_cases <- sample(results_df$cases, size = min(1000, nrow(results_df)))
+```
+
+Primary Tumor içerisinden 1000 örnek
+```{r}
+set.seed(34)
+selected_cases_PrimaryT <- sample(results_df_PrimaryT$cases, size = min(1000, nrow(results_df)))
+```
+
+```{r}
+query_brca_1000 <- GDCquery(
+  project = "TCGA-BRCA",
+  data.category = "Transcriptome Profiling",
+  data.type = "Gene Expression Quantification",
+  workflow.type = "STAR - Counts",
+  barcode = selected_cases_PrimaryT
+)
+```
+
+2. Veriyi İndirme ve Hazırlama
+```{r}
+GDCdownload(query_brca_1000, method = "api", files.per.chunk = 50)
+se_brca <- GDCprepare(query_brca_1000)
+```
+
+3. Ham Sayım Matrisini (Unstranded Counts) Çıkarma
+```{r}
+counts_brca <- as.data.frame(assay(se_brca, "unstranded"))
+```
+
+Gen isimlerini (Symbol) ilk sütun olarak ekleme
+```{r}
+gene_info <- as.data.frame(rowData(se_brca))[, c("gene_id", "gene_name", "gene_type")]
+counts_brca <- cbind(gene_info, counts_brca)
+```
+
+4. Etnik Köken, Irk, Cinsiyet ve Klinik Metadata'yı Çıkarma
+```{r}
+meta_brca <- as.data.frame(colData(se_brca))
+```
+
+İlgilendiğimiz demografik ve teknik sütunları seçme
+```{r}
+demo_cols <- intersect(
+  c("barcode", "patient", "sample_type", "gender", "race", "ethnicity",
+    "age_at_index", "ajcc_pathologic_stage", "paper_BRCA_Subtype_PAM50"),
+  colnames(meta_brca)
+)
+meta_clean <- meta_brca[, demo_cols]
+```
+
+Demografik dağılımı kontrol etme
+```{r}
+cat("--- Irk (Race) Dağılımı ---\n")
+print(table(meta_clean$race, useNA = "ifany"))
+```
+
+Etnik Köken dağılımı
+```{r}
+cat("--- Etnik Köken (Ethnicity) Dağılımı ---\n")
+print(table(meta_clean$ethnicity, useNA = "ifany"))
+```
+
+5. Dosyaları Kaydetme
+```{r}
+dir.create("TCGA_Verileri/1_Breast_BRCA", recursive = TRUE, showWarnings = FALSE)
+write.table(counts_brca, "TCGA_Verileri/1_Breast_BRCA/TCGA_BRCA_counts_1000.tsv", sep = "\t", row.names = FALSE, quote = FALSE)
+write.csv(meta_clean, "TCGA_Verileri/1_Breast_BRCA/TCGA_BRCA_metadata_1000.csv", row.names = FALSE)
+saveRDS(se_brca, "TCGA_Verileri/1_Breast_BRCA/TCGA_BRCA_se_1000.rds")
+```
+
+
+

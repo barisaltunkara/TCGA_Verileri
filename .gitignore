@@ -1,0 +1,14 @@
+TCGA_Verileri/
+GDCdata/
+MANIFEST.txt
+*.rds
+*.csv
+*.tsv
+*.CSV
+*.TSV
+TCGA_Verileri/1_Breast_BRCA/*.csv
+TCGA_Verileri/1_Breast_BRCA/*.tsv
+TCGA_Verileri/1_Breast_BRCA/*.rds
+TCGA_Verileri/2_Lung_LUAD_LUSC/*.csv
+TCGA_Verileri/2_Lung_LUAD_LUSC/*.tsv
+TCGA_Verileri/2_Lung_LUAD_LUSC/*.rds
