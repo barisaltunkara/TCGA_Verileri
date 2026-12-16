@@ -1,0 +1,184 @@
+---
+title: "TCGA-Brain"
+author: "BarisAltunkara"
+date: "2026-12-13"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Beyin kanserinde TCGA-GBM (Glioblastoma) ve TCGA-LGG (Düşük Dereceli Glioma) toplamda 700 civarı Primary Tumor örnekleri içerir. Bunu arttırmak için CPTAC-3 örneklerinden filtreleme ile (primary_site = "Brain) beyin örnekleri alınabilir.
+
+```{r}
+library(TCGAbiolinks)
+library(SummarizedExperiment)
+library(dplyr)
+```
+
+```{r}
+target_n <- 1000
+set.seed(34)
+```
+
+1. TCGA-GBM ve TCGA-LGG Primary Tumor sorguları
+```{r}
+q_gbm <- GDCquery(
+  project = "TCGA-GBM",
+  data.category = "Transcriptome Profiling",
+  data.type = "Gene Expression Quantification",
+  workflow.type = "STAR - Counts",
+  sample.type = "Primary Tumor"
+)
+```
+
+```{r}
+q_lgg <- GDCquery(
+  project = "TCGA-LGG",
+  data.category = "Transcriptome Profiling",
+  data.type = "Gene Expression Quantification",
+  workflow.type = "STAR - Counts",
+  sample.type = "Primary Tumor"
+)
+```
+
+```{r}
+df_gbm <- getResults(q_gbm) %>% mutate(source_project = "TCGA-GBM")
+df_lgg <- getResults(q_lgg) %>% mutate(source_project = "TCGA-LGG")
+df_tcga_brain <- bind_rows(df_gbm, df_lgg)
+```
+
+```{r}
+cat("TCGA Beyin (GBM + LGG) Primary Tumor sayısı:", nrow(df_tcga_brain), "\n")
+```
+
+2. 1000'e tamamlamak için CPTAC-3 Beyin Örneklerini eklemesi
+```{r}
+selected_list <- list()
+
+if (nrow(df_tcga_brain) >= target_n) {
+  selected_tcga <- df_tcga_brain %>% slice_sample(n = target_n)
+  selected_list[["TCGA"]] <- selected_tcga
+} else {
+  selected_list[["TCGA"]] <- df_tcga_brain
+  needed <- target_n - nrow(df_tcga_brain)
+  cat("1000 örneğe ulaşmak için gereken ek örnek sayısı:", needed, "\n")
+  
+  q_cptac_brain <- GDCquery(
+    project = "CPTAC-3",
+    data.category = "Transcriptome Profiling",
+    data.type = "Gene Expression Quantification",
+    workflow.type = "STAR - Counts",
+    sample.type = "Primary Tumor"
+  )
+  
+  df_cptac_brain <- getResults(q_cptac_brain)
+  
+  if ("cases.primary_site" %in% colnames(df_cptac_brain)) {
+    df_cptac_brain <- df_cptac_brain %>% filter(grepl("Brain", `cases.primary_site`, ignore.case = TRUE))
+  }
+  
+  df_cptac_brain <- df_cptac_brain %>% mutate(source_project = "CPTAC-3")
+  
+  if (nrow(df_cptac_brain) > 0) {
+    selected_cptac <- df_cptac_brain %>% slice_sample(n = min(needed, nrow(df_cptac_brain)))
+    selected_list[["CPTAC-3"]] <- selected_cptac
+  }
+}
+```
+
+3. Proje bazlı indirmek için fonksiyon
+```{r}
+prepare_by_project <- function(df_sub, proj_id) {
+  if (is.null(df_sub) || nrow(df_sub) == 0) return(NULL)
+  q_sub <- GDCquery(
+    project = proj_id,
+    data.category = "Transcriptome Profiling",
+    data.type = "Gene Expression Quantification",
+    workflow.type = "STAR - Counts",
+    sample.type = "Primary Tumor",
+    barcode = df_sub$cases
+  )
+  
+  GDCdownload(q_sub, method = "api", files.per.chunk = 50)
+  GDCprepare(q_sub)
+}
+```
+
+```{r}
+se_gbm <- prepare_by_project(selected_list[["TCGA"]] %>% filter(source_project == "TCGA-GBM"), "TCGA-GBM")
+se_lgg <- prepare_by_project(selected_list[["TCGA"]] %>% filter(source_project == "TCGA-LGG"), "TCGA-LGG")
+se_cptac <- prepare_by_project(selected_list[["CPTAC-3"]], "CPTAC-3")
+```
+
+```{r}
+se_objs <- Filter(Negate(is.null), list(GBM = se_gbm, LGG = se_lgg, CPTAC3 = se_cptac))
+```
+
+4. Matris ve metadata birleştirme
+```{r}
+extract_part <- function(se_obj, label) {
+  cnt <- as.data.frame(assay(se_obj, "unstranded"))
+  # Sütun adlarını benzersiz kılmak için proje öneki eklenebilir veya barkod korunabilir
+  colnames(cnt) <- paste0(label, "_", colnames(cnt))
+  meta <- as.data.frame(colData(se_obj))
+  meta$cohort_group <- label
+  meta$matrix_col_id <- colnames(cnt)
+  list(counts = cnt, meta = meta, genes = as.data.frame(rowData(se_obj)))
+}
+```
+
+```{r}
+parts <- mapply(extract_part, se_objs, names(se_objs), SIMPLIFY = FALSE)
+gene_annot <- parts[[1]]$genes[, c("gene_id", "gene_name", "gene_type")]
+brain_counts <- cbind(gene_annot, do.call(cbind, lapply(parts, function(x) x$counts)))
+```
+
+```{r}
+meta_cols <- c("matrix_col_id", "barcode", "patient", "cohort_group", "sample_type",
+               "gender", "race", "ethnicity", "age_at_index", "primary_diagnosis")
+```
+
+```{r}
+brain_meta <- bind_rows(lapply(parts, function(x) {
+  avail <- intersect(meta_cols, colnames(x$meta))
+  df_m <- x$meta[, avail, drop = FALSE]
+  for (col in setdiff(meta_cols, avail)) df_m[[col]] <- NA
+  df_m[, meta_cols]
+}))
+```
+
+```{r}
+cat("\nToplam çekilen Beyin Primary Tumor örnek sayısı:", ncol(brain_counts) - 3, "\n")
+cat("\n--- Kohort Dağılımı ---\n")
+print(table(brain_meta$cohort_group, useNA = "ifany"))
+```
+
+```{r}
+cat("\n--- Irk (Race) Dağılımı ---\n")
+print(table(brain_meta$race, useNA = "ifany"))
+```
+
+```{r}
+cat("\n--- Etnik Köken (Ethnicity) Dağılımı ---\n")
+print(table(brain_meta$ethnicity, useNA = "ifany"))
+```
+
+```{r}
+out_dir <- "TCGA_Verileri/3_Brain_GBM_LGG"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+write.table(brain_counts, file.path(out_dir, "Brain_PrimaryTumor_counts.tsv"),
+            sep = "\t", row.names = FALSE, quote = FALSE)
+write.csv(brain_meta, file.path(out_dir, "Brain_PrimaryTumor_metadata.csv"),
+          row.names = FALSE)
+saveRDS(se_objs, file.path(out_dir, "Brain_PrimaryTumor_se.rds"))
+```
+
+
+
+
+
+
+
+
